@@ -105,11 +105,22 @@ pub(super) fn protocol() -> proto::WireError {
 pub(super) fn interrupted(error: &wasmtime::Error) -> proto::WireError {
     let (code, message) = match error.downcast_ref::<wasmtime::Trap>() {
         Some(wasmtime::Trap::OutOfFuel) =>
-            ("plugin_resource_limit", "Wasm 插件计算额度耗尽"),
+            return proto::WireError::with_code("Wasm 插件计算额度耗尽", "plugin_resource_limit"),
         Some(wasmtime::Trap::StackOverflow) =>
-            ("plugin_resource_limit", "Wasm 插件执行栈溢出"),
-        Some(_) => ("plugin_trap", "Wasm 插件执行中断"),
-        None => ("plugin_protocol_error", "Wasm 插件超过资源限制或返回了无效消息"),
+            return proto::WireError::with_code("Wasm 插件执行栈溢出", "plugin_resource_limit"),
+        Some(_) => ("plugin_trap", "Wasm 插件执行中断".to_string()),
+        // Non-Trap failures (instantiation, host callback errors, etc.) used to be
+        // collapsed into a generic resource/protocol message that hid the real cause.
+        // Surface the underlying error chain so startup issues are actionable.
+        None => {
+            let chain = error.chain().map(|cause| cause.to_string()).collect::<Vec<_>>().join(" | ");
+            crate::server::logging::log_with_level(
+                "[Plugin]",
+                &format!("Wasm 非 Trap 执行错误详情：{chain}"),
+                "warn",
+            );
+            ("plugin_protocol_error", format!("Wasm 插件执行错误：{}", chain.chars().take(300).collect::<String>()))
+        }
     };
     proto::WireError::with_code(message, code)
 }

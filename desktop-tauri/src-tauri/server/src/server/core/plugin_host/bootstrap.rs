@@ -458,15 +458,37 @@ async fn start_pack_tracked(
         return None;
     }
     let mut claim: Option<super::packages::provenance::StartClaim> = None;
-    match start_pack_inner(store, pack, owners, &loading.attempt, source, &mut claim).await {
-        Ok(host) => {
-            let receipt = claim.and_then(|claim| claim.observe_loaded());
-            loading.finish();
-            crate::server::core::upstream_versions::wake();
-            Some((host, receipt))
+    // 冷启动（尤其是开机刚启动、多插件并发或内存/地址空间紧张）时，瞬时失败在稍后重试
+    // 往往即可恢复（过去用户只能手动把插件关掉再打开）。这里自动做最多 3 次尝试，
+    // 重试前先关闭上次失败的宿主以释放其运行实例与虚拟内存预留，再允许新宿主替换登记。
+    let mut last_error = String::new();
+    for attempt_no in 1..=3 {
+        match start_pack_inner(store.clone(), pack, owners, &loading.attempt, source.clone(), &mut claim).await {
+            Ok(host) => {
+                let receipt = claim.take().and_then(|claim| claim.observe_loaded());
+                loading.finish();
+                crate::server::core::upstream_versions::wake();
+                return Some((host, receipt));
+            }
+            Err(error) => {
+                last_error = error;
+                if let Some(old_host) = super::runtime::host_for_pack(&pack.id) {
+                    let _ = old_host.shutdown().await;
+                }
+                if attempt_no < 3 {
+                    logging::log_with_level(
+                        "[Plugin]",
+                        &format!("插件包「{}」第 {attempt_no} 次启动未成功（{last_error}），稍后自动重试…", pack.id),
+                        "warn",
+                    );
+                    tokio::time::sleep(Duration::from_millis(if attempt_no == 1 { 1500 } else { 3000 })).await;
+                    loading.attempt.phase(super::startup::Phase::Starting);
+                }
+            }
         }
-        Err(error) => { loading.fail(&error); None }
     }
+    loading.fail(&last_error);
+    None
 }
 
 async fn start_pack_inner(
@@ -615,6 +637,8 @@ async fn start_pack_inner(
         }
         Err(reason) => {
             logging::log("Plugin", &format!("插件包「{}」启动失败：{reason}", pack.id));
+            // 关闭未完成握手的宿主并等待其本地退出，避免残留实例占用内存与注册表槽位。
+            let _ = host.shutdown().await;
             Err(reason)
         }
     }

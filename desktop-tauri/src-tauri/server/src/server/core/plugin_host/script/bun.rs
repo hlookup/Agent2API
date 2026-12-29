@@ -157,8 +157,15 @@ pub fn snapshot() -> Value {
         .map(|host| host.options.exe.to_string_lossy().into_owned())
         .unwrap_or_default();
     let active_running = active_host.as_ref().is_some_and(|host| host.ready());
-    let error = match (&source, &managed_path_res) {
-        (EffectiveSource::Managed, Err(err)) => Some(err.clone()),
+    // Managed Bun is downloaded on demand only when installing or enabling script plugins.
+    // Do not surface "Bun unsupported on this platform" as a global error banner when the user
+    // has no enabled script plugins (e.g. pure Wasm plugin users on Windows 7).
+    let has_enabled_scripts = super::storage::read()
+        .map(|registry| registry.packages.iter().any(|package| package.enabled))
+        .unwrap_or(false);
+    let error = match (&source, &managed_path_res, has_enabled_scripts) {
+        (EffectiveSource::Managed, Err(err), true) => Some(err.clone()),
+        (EffectiveSource::Managed, Err(_), false) => None,
         _ => last_error().lock().ok().and_then(|saved| saved.clone()),
     };
 

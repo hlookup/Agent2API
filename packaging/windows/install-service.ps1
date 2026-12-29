@@ -24,6 +24,11 @@ param(
     [switch]$Purge
 )
 
+# PowerShell 2.0 没有 $PSScriptRoot 自动变量，从当前脚本完整路径推导。
+if (-not $PSScriptRoot) {
+    $PSScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+}
+
 $ErrorActionPreference = "Stop"
 $ServiceName = "Agent2API"
 $ExeName = "agent2api-server.exe"
@@ -34,10 +39,46 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "需要管理员权限。请以管理员身份打开 PowerShell，再运行安装脚本。"
 }
 
+# PowerShell 2.0 对原生命令的参数引号处理有缺陷（如 'binPath=' 后接含引号与空格的路径会被错误拼接），
+# 这里按 MSVCRT 规则自行拼接命令行并通过 ProcessStartInfo 原样传给 sc.exe。
+function Quote-MsvcrtArg {
+    param([string]$Value)
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append('"')
+    $slashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '\') { $slashes++; continue }
+        if ($ch -eq '"') {
+            [void]$sb.Append(('\' * ($slashes * 2 + 1)) + '"')
+        } else {
+            if ($slashes -gt 0) { [void]$sb.Append(('\' * $slashes)); $slashes = 0 }
+            [void]$sb.Append($ch)
+        }
+        $slashes = 0
+    }
+    if ($slashes -gt 0) { [void]$sb.Append(('\' * ($slashes * 2))) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
 function Invoke-ServiceCommand {
     param([string[]]$Arguments)
-    & "$env:SystemRoot\System32\sc.exe" @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "服务配置操作失败（退出码 $LASTEXITCODE）" }
+    $argLine = ($Arguments | ForEach-Object { Quote-MsvcrtArg $_ }) -join ' '
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = "$env:SystemRoot\System32\sc.exe"
+    $psi.Arguments = $argLine
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEnd()
+    $err = $p.StandardError.ReadToEnd()
+    $p.WaitForExit()
+    if ($out) { Write-Host $out }
+    if ($err) { Write-Host $err }
+    if ($p.ExitCode -ne 0) { throw "服务配置操作失败（sc 退出码 $($p.ExitCode)）：$argLine`n$out$err" }
 }
 
 function Wait-ServiceState {
@@ -87,10 +128,16 @@ function Set-ProgramPermissions {
         $rule = New-Object Security.AccessControl.FileSystemAccessRule($users, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
         $acl.AddAccessRule($rule)
     }
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    Set-Acl -Path $Path -AclObject $acl
 }
 
-$existing = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+# Windows 7 SP1 自带 PowerShell 2.0（无 Get-CimInstance，该 cmdlet 自 PS 3.0 才有）；
+# 高版本仍沿用 CIM，低版本退回等价的 WMI 查询。
+if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
+    $existing = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+} else {
+    $existing = Get-WmiObject Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+}
 $hadService = $null -ne $existing
 $environment = @{}
 if ($hadService) {
@@ -144,8 +191,17 @@ if ($Uninstall) {
         Invoke-ServiceCommand @('delete', $ServiceName)
     }
     if ($Purge) {
-        if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
-        if (Test-Path -LiteralPath $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
+        foreach ($purgeDir in @($InstallDir, $DataDir)) {
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+                if (-not (Test-Path -LiteralPath $purgeDir)) { break }
+                try {
+                    Remove-Item -LiteralPath $purgeDir -Recurse -Force -ErrorAction Stop
+                } catch {
+                    if ($attempt -eq 5) { throw }
+                    Start-Sleep -Seconds 1
+                }
+            }
+        }
         Write-Host "✅ 已卸载并清理"
     } else {
         Write-Host "✅ 服务已卸载，程序与数据保留：$InstallDir / $DataDir"
@@ -166,7 +222,7 @@ if ($DataDir -ieq $targetUi -or $DataDir.StartsWith($targetUi + '\', [StringComp
     throw "数据目录不能位于待替换的界面或升级工作目录内。"
 }
 
-$isSystem = -not $hadService -or $existing.StartName -in @('LocalSystem', 'NT AUTHORITY\SYSTEM')
+$isSystem = (-not $hadService) -or (@('LocalSystem', 'NT AUTHORITY\SYSTEM') -contains $existing.StartName)
 $backupExe = $null
 $backupUi = $null
 $replacedExe = $false
@@ -205,6 +261,12 @@ try {
     }
     Move-Item -LiteralPath $stagedExe -Destination $targetExe
     $replacedExe = $true
+    # Win7 SP1 发行包附带 WinRT API Set shim；必须与 exe 同目录，否则启动报 0xC0000135。
+    # 标准 Win10+ 发行包不含该文件，此时静默跳过。
+    $sourceShim = Join-Path $PSScriptRoot 'api-ms-win-core-winrt-error-l1-1-0.dll'
+    if (Test-Path -LiteralPath $sourceShim -PathType Leaf) {
+        Copy-Item -LiteralPath $sourceShim -Destination (Join-Path $InstallDir 'api-ms-win-core-winrt-error-l1-1-0.dll') -Force
+    }
     if ($hasUi) {
         if (Test-Path -LiteralPath $targetUi) {
             $backupUi = Join-Path $InstallDir "ui-$suffix.bak"
@@ -260,9 +322,15 @@ try {
         Write-Warning '当前使用自定义服务账号或界面位置，保持原设置，不启用一键更新。'
     }
 
-    $ruleName = "Agent2API 网关 (TCP $Port)"
-    if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Domain,Private | Out-Null
+    if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
+        $ruleName = "Agent2API 网关 (TCP $Port)"
+        if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Domain,Private | Out-Null
+        }
+    } else {
+        # Windows 7 / PowerShell 2.0 没有 NetSecurity 模块，退回 netsh advfirewall。
+        & "$env:SystemRoot\System32\netsh.exe" advfirewall firewall add rule name="Agent2API-Gateway-TCP-$Port" dir=in action=allow protocol=TCP localport=$Port profile=domain,private | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Warning "防火墙规则添加未完成（netsh 退出码 $LASTEXITCODE），仅本机访问可忽略。" }
     }
     $startAttempted = $true
     Start-Service -Name $ServiceName

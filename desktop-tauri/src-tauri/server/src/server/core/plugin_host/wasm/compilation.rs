@@ -110,6 +110,13 @@ fn apply_pulley_target(config: &mut Config) -> Result<(), String> {
 }
 
 pub(crate) fn configure_compatible_target(config: &mut Config) -> Result<bool, String> {
+    // Wasmtime 的 Cranelift / Winch 原生 JIT 只支持 64 位平台；32 位 x86（含
+    // Windows 7 SP1 x86）必须落到同指针宽度的 Pulley 解释器（pulley32），否则
+    // Engine::new 会因无可用编译后端而失败。
+    if cfg!(target_pointer_width = "32") {
+        apply_pulley_target(config)?;
+        return Ok(true);
+    }
     if native_jit_fallback_reason().is_some() {
         apply_pulley_target(config)?;
         return Ok(true);
@@ -123,6 +130,16 @@ fn engine() -> Result<Engine, String> {
         let mut config = Config::new();
         config.async_support(true).consume_fuel(true).max_wasm_stack(MAX_WASM_STACK_BYTES).async_stack_zeroing(true)
             .memory_reservation(MAX_WASM_MEMORY_BYTES as u64).memory_guard_size(64 * 1024);
+        if cfg!(target_pointer_width = "32") {
+            // 32 位 Windows（Win7 x86）进程用户态虚拟地址空间仅约 2 GiB。若沿用 1 GiB 的
+            // memory_reservation，多个插件在开机同时实例化时会因找不到连续的 1 GiB 地址段
+            // 而报 mmap failed to reserve 0x40020000 / os error 8，导致插件首次启动失败。
+            // 改为小初始预留 + 按需增长（实际上限仍由每次调用的 StoreLimits 严格约束）。
+            config.memory_reservation(32 * 1024 * 1024)
+                .memory_reservation_for_growth(16 * 1024 * 1024)
+                .memory_guard_size(64 * 1024)
+                .guard_before_linear_memory(false);
+        }
         configure_compatible_target(&mut config)
             .map_err(|error| format!("Wasm 运行环境初始化失败：{error}"))?;
         let mut fallback = config.clone();

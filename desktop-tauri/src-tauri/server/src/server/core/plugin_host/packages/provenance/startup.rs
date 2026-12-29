@@ -20,6 +20,7 @@ pub(super) struct PendingStart {
     receipt: Option<StartReceipt>,
 }
 
+#[derive(Clone)]
 pub(in crate::server::core::plugin_host) struct StartSource {
     identity: Arc<TransactionIdentity>,
     artifact: Arc<VerifiedArtifact>,
